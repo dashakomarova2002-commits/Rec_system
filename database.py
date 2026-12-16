@@ -1,8 +1,56 @@
-"""SQLite storage and backward-compatible migrations for GiftFinder PRO 2.0."""
+"""SQLite storage and backward-compatible migrations for GiftFinder PRO 2.1."""
 from pathlib import Path
 import sqlite3
 
 DB_PATH = Path(__file__).with_name("gifts.db")
+
+
+def connect_db(db_path=None):
+    """Foreign-key enforcement is a per-connection setting in SQLite."""
+    conn = sqlite3.connect(str(db_path or DB_PATH), timeout=20)
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _migrate_foreign_keys(conn):
+    """Rebuild legacy child tables transactionally; never silently discard rows.
+
+    Invalid legacy references abort initialization so the owner can correct them.
+    SQLite cannot add FOREIGN KEY constraints with ALTER TABLE ADD COLUMN.
+    """
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_recipient_owner ON Recipients(user_id, recipient_id)")
+    definitions = {
+        "Interactions": """interaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, gift_id INTEGER NOT NULL,
+            action TEXT, rating INTEGER, created_at TEXT,
+            FOREIGN KEY(user_id, recipient_id) REFERENCES Recipients(user_id, recipient_id) ON DELETE CASCADE,
+            FOREIGN KEY(gift_id) REFERENCES Gifts(gift_id) ON DELETE CASCADE""",
+        "Favorites": """favorite_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, gift_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, recipient_id, gift_id),
+            FOREIGN KEY(user_id, recipient_id) REFERENCES Recipients(user_id, recipient_id) ON DELETE CASCADE,
+            FOREIGN KEY(gift_id) REFERENCES Gifts(gift_id) ON DELETE CASCADE""",
+        "RecipientSimilarities": """profile_id INTEGER NOT NULL, neighbor_profile_id INTEGER NOT NULL,
+            similarity REAL NOT NULL, distance REAL NOT NULL,
+            computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(profile_id, neighbor_profile_id),
+            FOREIGN KEY(profile_id) REFERENCES Recipients(recipient_id) ON DELETE CASCADE,
+            FOREIGN KEY(neighbor_profile_id) REFERENCES Recipients(recipient_id) ON DELETE CASCADE""",
+    }
+    for table, definition in definitions.items():
+        if conn.execute(f"PRAGMA foreign_key_list({table})").fetchall():
+            continue
+        original_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        columns = ",".join('"' + column + '"' for column in original_columns)
+        conn.execute(f"CREATE TABLE {table}_with_fk ({definition})")
+        try:
+            conn.execute(f"INSERT INTO {table}_with_fk ({columns}) SELECT {columns} FROM {table}")
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"Таблица {table}: некорректные ссылки или пустые обязательные поля. "
+                             "Миграция отменена; исправьте исходные данные.") from exc
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {table}_with_fk RENAME TO {table}")
 
 # Additional starter catalogue. Existing gift IDs (1-10) and user data are untouched.
 # Missing photos are filled with category-level illustrative images during migration.
@@ -82,8 +130,7 @@ def _add_column(conn, table, name, declaration):
 def init_db(db_path=None):
     """Create missing tables and add new fields without dropping legacy data."""
     path = str(db_path or DB_PATH)
-    with sqlite3.connect(path, timeout=15) as conn:
-        conn.execute("PRAGMA foreign_keys=ON")
+    with connect_db(path) as conn:
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS Gifts (
             gift_id INTEGER PRIMARY KEY, name TEXT, category TEXT, tags_en TEXT,
@@ -164,6 +211,7 @@ def init_db(db_path=None):
             conn.execute("UPDATE Gifts SET image_url=? WHERE category=? AND (image_url IS NULL OR TRIM(image_url)='')",
                          (image_url, category))
 
+        _migrate_foreign_keys(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_gifts_price_gender ON Gifts(price,gender)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_gifts_category ON Gifts(category)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_interactions_user_recipient ON Interactions(user_id,recipient_id)")
