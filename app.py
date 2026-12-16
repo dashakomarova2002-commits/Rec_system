@@ -1,13 +1,13 @@
 """GiftFinder PRO 2.1 — transparent hybrid gift recommendations."""
 from pathlib import Path
 import os
-import sqlite3
+from html import escape
 from urllib.parse import quote_plus
 
 import pandas as pd
 import streamlit as st
 
-from database import init_db
+from database import connect_db, init_db
 from recommender import GiftRecommender
 
 DB_PATH = Path(__file__).with_name("gifts.db")
@@ -28,13 +28,13 @@ div[data-testid="stVerticalBlockBorderWrapper"] { height:100%; min-height:690px;
 
 st.title("🎁 GiftFinder PRO")
 st.caption("Гибридная рекомендательная система подбора подарков. Процент на карточке — нормированный рейтинг кандидата, не вероятность.")
-for key, default in {"current_recipient_id": None, "recs": None, "recs_recipient_id": None,
+for key, default in {"current_recipient_id": None, "recs": None, "recs_recipient_id": None, "recs_budget": None,
                      "last_budget": 10000, "online_results": None}.items():
     st.session_state.setdefault(key, default)
 
 
 def db_read(sql, params=()):
-    with sqlite3.connect(DB_PATH) as conn:
+    with connect_db(DB_PATH) as conn:
         return pd.read_sql_query(sql, conn, params=params)
 
 
@@ -59,11 +59,11 @@ def render_gift_card(gift, recipient_id, budget, context="catalog"):
         else:
             st.markdown("<div style='height:190px;border-radius:10px;background:#eeeeee;display:flex;align-items:center;justify-content:center;color:#777'>Фото пока не добавлено</div>", unsafe_allow_html=True)
 
-        st.markdown(f'<div class="gift-card-title"><b>{gift.get("name", "Подарок")}</b></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="gift-card-title"><b>{escape(str(gift.get("name", "Подарок")))}</b></div>', unsafe_allow_html=True)
         price = pd.to_numeric(pd.Series([gift.get("price")]), errors="coerce").iloc[0]
         st.markdown(f"### {price:,.0f} ₽".replace(",", " ") if pd.notna(price) else "### Цена не указана")
         description = str(gift.get("description") or "Описание отсутствует")
-        st.markdown(f'<div class="gift-card-description">{description[:180]}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="gift-card-description">{escape(description[:180])}</div>', unsafe_allow_html=True)
 
         if context.startswith("recommendations"):
             score = int(gift.get("match_percent", 0))
@@ -93,6 +93,7 @@ def render_gift_card(gift, recipient_id, budget, context="catalog"):
         with f1:
             if st.button("❤️ Сохранено" if favorite else "♡ В избранное", key=f"fav-{context}-{recipient_id}-{gid}", use_container_width=True):
                 engine.remove_favorite(USER_ID, recipient_id, gid) if favorite else engine.add_favorite(USER_ID, recipient_id, gid)
+                st.session_state.recs = None
                 st.rerun()
         if context.startswith("recommendations"):
             with f2:
@@ -100,12 +101,14 @@ def render_gift_card(gift, recipient_id, budget, context="catalog"):
                     engine.save_feedback(USER_ID, recipient_id, gid, "like")
                     st.session_state.recs = engine.hybrid_recommend(USER_ID, recipient_id, budget)
                     st.session_state.recs_recipient_id = recipient_id
+                    st.session_state.recs_budget = budget
                     st.rerun()
             with f3:
                 if st.button("👎 Не подходит", key=f"dislike-{context}-{recipient_id}-{gid}", use_container_width=True):
                     engine.save_feedback(USER_ID, recipient_id, gid, "dislike")
                     st.session_state.recs = engine.hybrid_recommend(USER_ID, recipient_id, budget)
                     st.session_state.recs_recipient_id = recipient_id
+                    st.session_state.recs_budget = budget
                     st.rerun()
 
 
@@ -133,7 +136,7 @@ with tab_profiles:
                 st.error("Введите имя получателя.")
             else:
                 code = {"Мужской": "M", "Женский": "F", "Не указан": "U"}[new_gender]
-                with sqlite3.connect(DB_PATH) as conn:
+                with connect_db(DB_PATH) as conn:
                     conn.execute("INSERT INTO Recipients(user_id,name,gender,age,interests) VALUES(?,?,?,?,?)",
                                  (USER_ID, new_name.strip(), code, int(new_age), ", ".join(new_interests)))
                 st.success("Профиль создан.")
@@ -208,12 +211,15 @@ else:
                 engine.rebuild_similarity_matrix()
                 st.session_state.recs = engine.hybrid_recommend(USER_ID, int(rid), budget, limit=12)
                 st.session_state.recs_recipient_id = int(rid)
-            if st.button("🔄 Показать следующую подборку", use_container_width=True):
+                st.session_state.recs_budget = budget
+            if st.button("🔄 Пересчитать подборку", use_container_width=True):
                 engine = GiftRecommender(DB_PATH)
                 st.session_state.recs = engine.hybrid_recommend(USER_ID, int(rid), budget, limit=12)
                 st.session_state.recs_recipient_id = int(rid)
+                st.session_state.recs_budget = budget
         with right:
-            recs = st.session_state.recs if st.session_state.recs_recipient_id == int(rid) else None
+            recs = st.session_state.recs if (st.session_state.recs_recipient_id == int(rid)
+                                           and st.session_state.recs_budget == budget) else None
             if recs is None:
                 st.markdown("### Здесь появятся персональные рекомендации")
                 st.caption("Система проанализирует интересы, возраст, пол, бюджет, предыдущие оценки и сходство с другими профилями.")
@@ -268,14 +274,8 @@ else:
         st.markdown("---")
         st.markdown(f"### ✨ Персональные предложения для {cat_profile['name']}")
         st.caption("Подборка формируется рекомендательным алгоритмом по интересам, возрасту, полу, бюджету и истории оценок. Это не случайная реклама.")
-        catalog_recs = engine.hybrid_recommend(USER_ID, int(cat_rid), cat_budget or 1000000, limit=9)
-        if not catalog_recs.empty:
-            if category != "Все категории":
-                catalog_recs = catalog_recs[catalog_recs["category"] == category]
-            if search.strip():
-                feature_cols = [c for c in ["name", "category", "tags_en", "description"] if c in catalog_recs.columns]
-                mask = catalog_recs[feature_cols].fillna("").astype(str).agg(" ".join, axis=1).str.contains(search.strip(), case=False, regex=False)
-                catalog_recs = catalog_recs[mask]
+        catalog_recs = engine.hybrid_recommend(USER_ID, int(cat_rid), cat_budget or 1000000,
+                                               limit=9, category=category, search=search)
         if catalog_recs.empty:
             st.info(f"Для профиля «{cat_profile['name']}» пока нет новых рекомендаций по выбранным фильтрам. Попробуйте изменить категорию, поиск или бюджет либо оцените больше товаров.")
         else:
@@ -371,14 +371,14 @@ else:
         m2.metric("Товары в матрице", summary["gifts"])
         m3.metric("Оценки", summary["ratings"])
         m4.metric("Ненулевые связи", summary["similarity_pairs"])
-        st.write(f"Заполнение разреженной матрицы: **{summary['density']:.1%}**")
+        st.write(f"Доля ненулевых элементов матрицы: **{summary['density']:.1%}**")
         st.progress(int(summary["density"] * 100))
         st.info("Строки матрицы предпочтений — профили получателей, столбцы — товары. Лайк = +1, дизлайк = −1, отсутствие оценки = 0. Для профилей рассчитывается знаковое косинусное сходство в диапазоне от −1 до 1. Расстояние нормируется по формуле d = (1 − сходство) / 2 и находится в диапазоне от 0 до 1. Отрицательное сходство означает противоположные оценки. Пары сохраняются в SQLite в таблице RecipientSimilarities.")
         st.caption("В матрице: лайк = +1, дизлайк = −1, избранное = +0,5. Явная оценка всегда важнее избранного; отсутствие действия = 0.")
         preference = engine.get_preference_matrix()
         if not preference.empty:
             st.markdown("**Матрица предпочтений (строки — профили, столбцы — товары)**")
-            st.caption("1 — лайк, −1 — дизлайк, 0 — оценка отсутствует. Для компактности показываются ID профилей и товаров.")
+            st.caption("1 — лайк, −1 — дизлайк, 0,5 — избранное без явной оценки, 0 — действие отсутствует. Для компактности показываются ID профилей и товаров.")
             profile_name_map = dict(zip(profiles["recipient_id"].astype(int), profiles["name"].astype(str)))
             gift_name_map = dict(zip(engine.gifts["gift_id"].astype(int), engine.gifts["name"].astype(str)))
             preference.index = [f"{profile_name_map.get(int(x), x)} (ID {x})" for x in preference.index]

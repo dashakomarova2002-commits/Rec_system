@@ -1,18 +1,16 @@
-"""GiftFinder PRO: hybrid recommendations and sparse profile-similarity model."""
+"""GiftFinder PRO 2.1: hybrid recommendations and profile-similarity model."""
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.sparse import csr_matrix
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from database import connect_db
+from recommendation_math import TfidfEncoder, cosine_similarity
 
 INTEREST_TERMS = {
     "Хобби и спорт": "sport hobby fishing outdoor fitness running cycling camping",
@@ -47,7 +45,7 @@ class GiftRecommender:
         self.load_data()
 
     def _connect(self):
-        return sqlite3.connect(self.db_path, timeout=20)
+        return connect_db(self.db_path)
 
     def load_data(self):
         with self._connect() as conn:
@@ -66,9 +64,9 @@ class GiftRecommender:
     def _safe_text(value):
         return "" if pd.isna(value) else str(value)
 
-    # ---------- Sparse preference matrix and persisted similarity matrix ----------
+    # ---------- Preference matrix and persisted similarity matrix ----------
     def build_preference_matrix(self):
-        """Return sparse preference matrix: explicit ratings override implicit favorites.
+        """Return preference matrix: explicit ratings override implicit favorites.
 
         Like=1, dislike=-1, favorite=0.5, no action=0. A favorite is used
         only when there is no explicit like/dislike for that profile and gift.
@@ -98,7 +96,7 @@ class GiftRecommender:
                 if pair not in explicit_pairs:
                     records.append((pair[0], pair[1], 0.5))
         if not records:
-            return csr_matrix((0, 0), dtype=np.float32), [], []
+            return np.zeros((0, 0), dtype=float), [], []
         profile_ids = sorted({r[0] for r in records})
         gift_ids = sorted({r[1] for r in records})
         p_index = {value: i for i, value in enumerate(profile_ids)}
@@ -106,15 +104,16 @@ class GiftRecommender:
         rows = [p_index[r[0]] for r in records]
         cols = [g_index[r[1]] for r in records]
         data = [r[2] for r in records]
-        matrix = csr_matrix((data, (rows, cols)), shape=(len(profile_ids), len(gift_ids)), dtype=np.float32)
+        matrix = np.zeros((len(profile_ids), len(gift_ids)), dtype=float)
+        matrix[rows, cols] = data
         return matrix, profile_ids, gift_ids
 
     def rebuild_similarity_matrix(self):
         """Persist signed cosine similarities and normalized distances [0, 1]."""
         matrix, profile_ids, _ = self.build_preference_matrix()
         records = []
-        if matrix.shape[0] > 1 and matrix.nnz:
-            similarities = cosine_similarity(matrix, dense_output=True)
+        if matrix.shape[0] > 1 and np.count_nonzero(matrix):
+            similarities = cosine_similarity(matrix)
             for i, profile_id in enumerate(profile_ids):
                 for j, other_id in enumerate(profile_ids):
                     if i == j:
@@ -140,11 +139,11 @@ class GiftRecommender:
         return pairs.pivot(index="profile_id", columns="neighbor_profile_id", values="similarity").fillna(0)
 
     def get_preference_matrix(self):
-        """Dense display view of the sparse profile-by-gift preference matrix."""
+        """Display view of the profile-by-gift preference matrix."""
         matrix, profile_ids, gift_ids = self.build_preference_matrix()
         if not profile_ids or not gift_ids:
             return pd.DataFrame()
-        return pd.DataFrame(matrix.toarray(), index=profile_ids, columns=gift_ids)
+        return pd.DataFrame(matrix, index=profile_ids, columns=gift_ids)
 
     def get_similarity_matrix_full(self):
         """Return a square profile similarity matrix, including zero-similarity pairs."""
@@ -163,7 +162,7 @@ class GiftRecommender:
         return result
 
     def get_distance_matrix(self):
-        """Distance matrix d=1-similarity; diagonal is zero."""
+        """Distance matrix d=(1-similarity)/2; diagonal is zero."""
         similarities = self.get_similarity_matrix_full()
         if similarities.empty:
             return similarities
@@ -176,10 +175,11 @@ class GiftRecommender:
     def matrix_summary(self):
         matrix, profile_ids, gift_ids = self.build_preference_matrix()
         possible = matrix.shape[0] * matrix.shape[1]
-        density = (matrix.nnz / possible) if possible else 0.0
+        nonzero = int(np.count_nonzero(matrix))
+        density = (nonzero / possible) if possible else 0.0
         with self._connect() as conn:
             similarity_count = conn.execute("SELECT COUNT(*) FROM RecipientSimilarities").fetchone()[0]
-        return {"profiles": len(profile_ids), "gifts": len(gift_ids), "ratings": int(matrix.nnz),
+        return {"profiles": len(profile_ids), "gifts": len(gift_ids), "ratings": nonzero,
                 "density": density, "similarity_pairs": int(similarity_count)}
 
     # ---------- Feedback and favorites ----------
@@ -250,7 +250,9 @@ class GiftRecommender:
     def _latest_profile_ratings(self, recipient_id):
         with self._connect() as conn:
             return pd.read_sql_query(
-                """SELECT i.recipient_id, i.gift_id, i.rating FROM Interactions i
+                """SELECT i.recipient_id, i.gift_id,
+                          COALESCE(i.rating, CASE i.action WHEN 'like' THEN 1 WHEN 'dislike' THEN -1 END) AS rating
+                   FROM Interactions i
                    JOIN (SELECT recipient_id,gift_id,MAX(interaction_id) AS last_id
                          FROM Interactions GROUP BY recipient_id,gift_id) latest
                    ON latest.last_id=i.interaction_id WHERE i.recipient_id=?""", conn,
@@ -297,13 +299,14 @@ class GiftRecommender:
                 scores[int(gift_id)] = float(np.clip((weighted_rating + 1.0) / 2.0, 0.0, 1.0))
         return scores
 
-    def hybrid_recommend(self, user_id, recipient_id, max_budget, limit=8):
+    def hybrid_recommend(self, user_id, recipient_id, max_budget, limit=8, category=None, search=""):
         """Hybrid ranking with explicit interest alignment, feedback, CF and transparent reasons.
 
         Match percent is a normalized ranking score, not a probability or model accuracy.
         """
         with self._connect() as conn:
-            rows = pd.read_sql_query("SELECT * FROM Recipients WHERE recipient_id=?", conn, params=(int(recipient_id),))
+            rows = pd.read_sql_query("SELECT * FROM Recipients WHERE recipient_id=? AND user_id=?", conn,
+                                     params=(int(recipient_id), int(user_id)))
         if rows.empty or self.gifts.empty:
             return pd.DataFrame()
         recipient = rows.iloc[0]
@@ -314,6 +317,11 @@ class GiftRecommender:
         gifts = self.gifts.copy()
         gifts["price"] = pd.to_numeric(gifts["price"], errors="coerce")
         gifts = gifts[gifts["price"].notna() & (gifts["price"] <= budget)].copy()
+        if category and category != "Все категории":
+            gifts = gifts[gifts["category"] == category].copy()
+        if search.strip():
+            text = gifts.reindex(columns=FEATURE_COLUMNS, fill_value="").fillna("").astype(str).agg(" ".join, axis=1)
+            gifts = gifts[text.str.contains(search.strip(), case=False, regex=False)].copy()
         gender = self._safe_text(recipient.get("gender", "U"))
         if gender in {"M", "F"}:
             gifts = gifts[gifts["gender"].fillna("U").isin([gender, "U"])].copy()
@@ -337,14 +345,10 @@ class GiftRecommender:
 
         # Content similarity is complemented by an explicit category match. This avoids
         # accidental category matches caused by generic words in product descriptions.
-        try:
-            vectorizer = TfidfVectorizer(ngram_range=(1, 2), token_pattern=r"(?u)\b\w+\b", sublinear_tf=True)
-            vectorizer.fit(all_features.tolist() + [profile_text or "gift"])
-            candidate_vectors = vectorizer.transform(gifts["_features"].tolist())
-            profile_vector = vectorizer.transform([profile_text or "gift"])
-            lexical = cosine_similarity(profile_vector, candidate_vectors).ravel()
-        except ValueError:
-            lexical = np.zeros(len(gifts), dtype=float)
+        vectorizer = TfidfEncoder().fit(all_features.tolist())
+        candidate_vectors = vectorizer.transform(gifts["_features"].tolist())
+        profile_vector = vectorizer.transform([profile_text])
+        lexical = cosine_similarity(profile_vector, candidate_vectors).ravel()
         gifts["content_score"] = np.clip(lexical, 0.0, 1.0)
         if mapped_categories:
             gifts["category_score"] = gifts["category"].isin(mapped_categories).astype(float)
@@ -544,7 +548,7 @@ class GiftRecommender:
             ids = []
             for name, gender, age, interests in profiles:
                 cur = conn.execute(
-                    "INSERT INTO Recipients(user_id,name,gender,age,interests) VALUES(0,?,?,?,?)",
+                    "INSERT INTO Recipients(user_id,name,gender,age,interests) VALUES(1,?,?,?,?)",
                     (name, gender, age, interests))
                 ids.append(int(cur.lastrowid))
             gift_rows = conn.execute("SELECT gift_id FROM Gifts ORDER BY gift_id LIMIT 8").fetchall()
@@ -562,7 +566,7 @@ class GiftRecommender:
                 for gid, action in pattern:
                     rating = 1 if action == 'like' else -1
                     conn.execute(
-                        "INSERT INTO Interactions(user_id,recipient_id,gift_id,action,rating,created_at) VALUES(0,?,?,?,?,CURRENT_TIMESTAMP)",
+                        "INSERT INTO Interactions(user_id,recipient_id,gift_id,action,rating,created_at) VALUES(1,?,?,?,?,CURRENT_TIMESTAMP)",
                         (rid, gid, action, rating))
         self.load_data()
         self.rebuild_similarity_matrix()
@@ -593,7 +597,10 @@ class GiftRecommender:
             conn.execute("DELETE FROM Interactions WHERE recipient_id=?", (int(recipient_id),))
             conn.execute("DELETE FROM RecipientSimilarities WHERE profile_id=? OR neighbor_profile_id=?", (int(recipient_id), int(recipient_id)))
             cur = conn.execute("DELETE FROM Recipients WHERE recipient_id=?", (int(recipient_id),))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        self.load_data()
+        self.rebuild_similarity_matrix()
+        return deleted
 
     def add_catalog_product(self, product):
         name = str(product.get("name") or "").strip()
