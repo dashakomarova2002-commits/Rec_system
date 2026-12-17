@@ -1,4 +1,4 @@
-"""SQLite storage and backward-compatible migrations for GiftFinder PRO 2.6."""
+"""SQLite storage and backward-compatible migrations for GiftFinder PRO."""
 from pathlib import Path
 import sqlite3
 

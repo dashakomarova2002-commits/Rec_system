@@ -1,4 +1,4 @@
-"""GiftFinder PRO 2.6 — transparent hybrid gift recommendations."""
+"""GiftFinder PRO — transparent hybrid gift recommendations."""
 from html import escape
 from pathlib import Path
 import os

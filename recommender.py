@@ -1,4 +1,4 @@
-"""GiftFinder PRO 2.6: hybrid recommendations and profile-similarity model."""
+"""GiftFinder PRO: hybrid recommendations and profile-similarity model."""
 from __future__ import annotations
 
 import json
@@ -627,7 +627,7 @@ class GiftRecommender:
         params = urllib.parse.urlencode({"engine": "google_shopping", "q": str(query).strip(),
                                          "api_key": str(api_key), "hl": "ru", "gl": "ru", "num": int(limit)})
         request = urllib.request.Request("https://serpapi.com/search.json?" + params,
-                                         headers={"User-Agent": "GiftFinderPRO/2.5"})
+                                         headers={"User-Agent": "GiftFinderPRO"})
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 payload = json.loads(response.read().decode("utf-8"))
