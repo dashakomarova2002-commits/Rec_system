@@ -152,7 +152,7 @@ class ProjectTests(unittest.TestCase):
             self.skipTest('Optional legacy database is absent')
         target = Path(self.tmp.name) / 'legacy.db'
         shutil.copy2(source, target)
-        with sqlite3.connect(target) as conn:
+        with connect_db(target) as conn:
             before = {table: conn.execute(f'SELECT * FROM {table} ORDER BY 1').fetchall()
                       for table in ['Recipients', 'Interactions', 'Favorites', 'RecipientSimilarities']}
         init_db(target)
@@ -164,12 +164,12 @@ class ProjectTests(unittest.TestCase):
 
     def test_invalid_legacy_migration_rolls_back(self):
         target = Path(self.tmp.name) / 'invalid.db'
-        with sqlite3.connect(target) as conn:
+        with connect_db(target) as conn:
             conn.execute('CREATE TABLE Interactions(interaction_id INTEGER PRIMARY KEY, user_id INTEGER, recipient_id INTEGER, gift_id INTEGER, action TEXT, rating INTEGER)')
             conn.execute("INSERT INTO Interactions VALUES(1,1,999,1,'like',1)")
         with self.assertRaisesRegex(ValueError, 'Interactions'):
             init_db(target)
-        with sqlite3.connect(target) as conn:
+        with connect_db(target) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM Interactions').fetchone()[0], 1)
             self.assertEqual(conn.execute('PRAGMA foreign_key_list(Interactions)').fetchall(), [])
             self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%_with_fk'").fetchall(), [])
@@ -177,3 +177,4 @@ class ProjectTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

@@ -7,6 +7,7 @@ import re
 from collections import Counter
 
 import numpy as np
+from scipy.sparse import csr_matrix, issparse
 
 
 def cosine_similarity(left, right=None):
@@ -15,11 +16,23 @@ def cosine_similarity(left, right=None):
     A zero vector has similarity zero to every vector, including itself.
     Signed preference vectors therefore produce values in [-1, 1].
     """
-    left = np.asarray(left, dtype=float)
-    right = left if right is None else np.asarray(right, dtype=float)
+    # Keep preference rows sparse. Only the pairwise result is dense.
+    sparse = issparse(left) or issparse(right)
+    def prepare(values):
+        return csr_matrix(values, dtype=float) if sparse else np.asarray(values, dtype=float)
+
+    def norms(values):
+        if sparse:
+            return np.sqrt(np.asarray(values.multiply(values).sum(axis=1)).ravel())
+        return np.sqrt(np.sum(values * values, axis=1))
+
+    left = prepare(left)
+    right = left if right is None else prepare(right)
     numerator = left @ right.T
-    left_norm = np.sqrt(np.sum(left * left, axis=1))
-    right_norm = np.sqrt(np.sum(right * right, axis=1))
+    if sparse:
+        numerator = numerator.toarray()
+    left_norm = norms(left)
+    right_norm = left_norm if right is left else norms(right)
     denominator = left_norm[:, None] * right_norm[None, :]
     result = np.zeros_like(numerator)
     np.divide(numerator, denominator, out=result, where=denominator > 0)
@@ -59,3 +72,4 @@ class TfidfEncoder:
             for column, weight in weights:
                 matrix[row, column] = weight / norm
         return matrix
+

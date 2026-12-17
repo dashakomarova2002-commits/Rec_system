@@ -1,4 +1,4 @@
-"""GiftFinder PRO 2.1: hybrid recommendations and profile-similarity model."""
+"""GiftFinder PRO 2.6: hybrid recommendations and profile-similarity model."""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.sparse import csr_matrix
 from database import connect_db
 from recommendation_math import TfidfEncoder, cosine_similarity
 
@@ -66,7 +67,7 @@ class GiftRecommender:
 
     # ---------- Preference matrix and persisted similarity matrix ----------
     def build_preference_matrix(self):
-        """Return preference matrix: explicit ratings override implicit favorites.
+        """Return sparse preference matrix: explicit ratings override implicit favorites.
 
         Like=1, dislike=-1, favorite=0.5, no action=0. A favorite is used
         only when there is no explicit like/dislike for that profile and gift.
@@ -96,7 +97,7 @@ class GiftRecommender:
                 if pair not in explicit_pairs:
                     records.append((pair[0], pair[1], 0.5))
         if not records:
-            return np.zeros((0, 0), dtype=float), [], []
+            return csr_matrix((0, 0), dtype=np.float32), [], []
         profile_ids = sorted({r[0] for r in records})
         gift_ids = sorted({r[1] for r in records})
         p_index = {value: i for i, value in enumerate(profile_ids)}
@@ -104,15 +105,14 @@ class GiftRecommender:
         rows = [p_index[r[0]] for r in records]
         cols = [g_index[r[1]] for r in records]
         data = [r[2] for r in records]
-        matrix = np.zeros((len(profile_ids), len(gift_ids)), dtype=float)
-        matrix[rows, cols] = data
+        matrix = csr_matrix((data, (rows, cols)), shape=(len(profile_ids), len(gift_ids)), dtype=np.float32)
         return matrix, profile_ids, gift_ids
 
     def rebuild_similarity_matrix(self):
         """Persist signed cosine similarities and normalized distances [0, 1]."""
         matrix, profile_ids, _ = self.build_preference_matrix()
         records = []
-        if matrix.shape[0] > 1 and np.count_nonzero(matrix):
+        if matrix.shape[0] > 1 and matrix.nnz:
             similarities = cosine_similarity(matrix)
             for i, profile_id in enumerate(profile_ids):
                 for j, other_id in enumerate(profile_ids):
@@ -139,11 +139,11 @@ class GiftRecommender:
         return pairs.pivot(index="profile_id", columns="neighbor_profile_id", values="similarity").fillna(0)
 
     def get_preference_matrix(self):
-        """Display view of the profile-by-gift preference matrix."""
+        """Dense display view of the sparse profile-by-gift preference matrix."""
         matrix, profile_ids, gift_ids = self.build_preference_matrix()
         if not profile_ids or not gift_ids:
             return pd.DataFrame()
-        return pd.DataFrame(matrix, index=profile_ids, columns=gift_ids)
+        return pd.DataFrame(matrix.toarray(), index=profile_ids, columns=gift_ids)
 
     def get_similarity_matrix_full(self):
         """Return a square profile similarity matrix, including zero-similarity pairs."""
@@ -175,11 +175,10 @@ class GiftRecommender:
     def matrix_summary(self):
         matrix, profile_ids, gift_ids = self.build_preference_matrix()
         possible = matrix.shape[0] * matrix.shape[1]
-        nonzero = int(np.count_nonzero(matrix))
-        density = (nonzero / possible) if possible else 0.0
+        density = (matrix.nnz / possible) if possible else 0.0
         with self._connect() as conn:
             similarity_count = conn.execute("SELECT COUNT(*) FROM RecipientSimilarities").fetchone()[0]
-        return {"profiles": len(profile_ids), "gifts": len(gift_ids), "ratings": nonzero,
+        return {"profiles": len(profile_ids), "gifts": len(gift_ids), "ratings": int(matrix.nnz),
                 "density": density, "similarity_pairs": int(similarity_count)}
 
     # ---------- Feedback and favorites ----------
@@ -234,7 +233,7 @@ class GiftRecommender:
         if age is not None:
             gifts = gifts[(pd.to_numeric(gifts["min_age"], errors="coerce").fillna(0) <= int(age)) &
                           (pd.to_numeric(gifts["max_age"], errors="coerce").fillna(120) >= int(age))]
-        if search.strip():
+        if search.strip() and not gifts.empty:
             cols = [c for c in FEATURE_COLUMNS if c in gifts]
             mask = gifts[cols].fillna("").astype(str).agg(" ".join, axis=1).str.contains(search.strip(), case=False, regex=False)
             gifts = gifts[mask]
@@ -319,7 +318,7 @@ class GiftRecommender:
         gifts = gifts[gifts["price"].notna() & (gifts["price"] <= budget)].copy()
         if category and category != "Все категории":
             gifts = gifts[gifts["category"] == category].copy()
-        if search.strip():
+        if search.strip() and not gifts.empty:
             text = gifts.reindex(columns=FEATURE_COLUMNS, fill_value="").fillna("").astype(str).agg(" ".join, axis=1)
             gifts = gifts[text.str.contains(search.strip(), case=False, regex=False)].copy()
         gender = self._safe_text(recipient.get("gender", "U"))
@@ -453,7 +452,9 @@ class GiftRecommender:
         links = result["name"].apply(self.marketplace_links)
         for key in ("wb_link", "ozon_link", "google_link"):
             result[key] = links.apply(lambda value: value[key])
-        result["is_favorite"] = result["gift_id"].apply(lambda gid: self.is_favorite(user_id, recipient_id, int(gid)))
+        with self._connect() as conn:
+            saved = {r[0] for r in conn.execute("SELECT gift_id FROM Favorites WHERE user_id=? AND recipient_id=?", (int(user_id), int(recipient_id)))}
+        result["is_favorite"] = result["gift_id"].isin(saved)
         return result.drop(columns=["_features"], errors="ignore").reset_index(drop=True)
 
     def get_profile_neighbors(self, recipient_id, min_similarity=0.0):
@@ -534,11 +535,8 @@ class GiftRecommender:
         with self._connect() as conn:
             # Remove only profiles generated by this demo helper; real profiles are untouched.
             old_ids = [int(row[0]) for row in conn.execute(
-                "SELECT recipient_id FROM Recipients WHERE name LIKE '[ТЕСТ] %'").fetchall()]
+                "SELECT recipient_id FROM Recipients WHERE is_demo=1").fetchall()]
             for rid in old_ids:
-                conn.execute("DELETE FROM Favorites WHERE recipient_id=?", (rid,))
-                conn.execute("DELETE FROM Interactions WHERE recipient_id=?", (rid,))
-                conn.execute("DELETE FROM RecipientSimilarities WHERE profile_id=? OR neighbor_profile_id=?", (rid, rid))
                 conn.execute("DELETE FROM Recipients WHERE recipient_id=?", (rid,))
             profiles = [
                 ('[ТЕСТ] Алексей', 'M', 28, 'Электроника, Хобби и спорт'),
@@ -548,13 +546,13 @@ class GiftRecommender:
             ids = []
             for name, gender, age, interests in profiles:
                 cur = conn.execute(
-                    "INSERT INTO Recipients(user_id,name,gender,age,interests) VALUES(1,?,?,?,?)",
+                    "INSERT INTO Recipients(user_id,name,gender,age,interests,is_demo) VALUES(1,?,?,?,?,1)",
                     (name, gender, age, interests))
                 ids.append(int(cur.lastrowid))
             gift_rows = conn.execute("SELECT gift_id FROM Gifts ORDER BY gift_id LIMIT 8").fetchall()
             gift_ids = [int(row[0]) for row in gift_rows]
-            if len(gift_ids) < 6:
-                raise RuntimeError('Для демонстрации нужно не менее 6 товаров в каталоге.')
+            if len(gift_ids) < 7:
+                raise RuntimeError('Для демонстрации нужно не менее 7 товаров в каталоге.')
             # Алексей и Мария разделяют положительные/отрицательные оценки; Мария
             # дополнительно любит товар, который Алексей ещё не оценивал.
             patterns = [
@@ -575,11 +573,8 @@ class GiftRecommender:
     def remove_demo_profiles(self):
         with self._connect() as conn:
             ids = [int(row[0]) for row in conn.execute(
-                "SELECT recipient_id FROM Recipients WHERE name LIKE '[ТЕСТ] %'").fetchall()]
+                "SELECT recipient_id FROM Recipients WHERE is_demo=1").fetchall()]
             for rid in ids:
-                conn.execute("DELETE FROM Favorites WHERE recipient_id=?", (rid,))
-                conn.execute("DELETE FROM Interactions WHERE recipient_id=?", (rid,))
-                conn.execute("DELETE FROM RecipientSimilarities WHERE profile_id=? OR neighbor_profile_id=?", (rid, rid))
                 conn.execute("DELETE FROM Recipients WHERE recipient_id=?", (rid,))
         self.load_data()
         self.rebuild_similarity_matrix()
@@ -593,9 +588,6 @@ class GiftRecommender:
 
     def delete_recipient(self, recipient_id):
         with self._connect() as conn:
-            conn.execute("DELETE FROM Favorites WHERE recipient_id=?", (int(recipient_id),))
-            conn.execute("DELETE FROM Interactions WHERE recipient_id=?", (int(recipient_id),))
-            conn.execute("DELETE FROM RecipientSimilarities WHERE profile_id=? OR neighbor_profile_id=?", (int(recipient_id), int(recipient_id)))
             cur = conn.execute("DELETE FROM Recipients WHERE recipient_id=?", (int(recipient_id),))
             deleted = cur.rowcount > 0
         self.load_data()
@@ -635,18 +627,28 @@ class GiftRecommender:
         params = urllib.parse.urlencode({"engine": "google_shopping", "q": str(query).strip(),
                                          "api_key": str(api_key), "hl": "ru", "gl": "ru", "num": int(limit)})
         request = urllib.request.Request("https://serpapi.com/search.json?" + params,
-                                         headers={"User-Agent": "GiftFinderPRO/2.1"})
+                                         headers={"User-Agent": "GiftFinderPRO/2.5"})
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except Exception as exc:
-            raise RuntimeError(f"Не удалось получить результаты интернет-поиска: {exc}") from exc
+            raise RuntimeError("Поиск недоступен. Проверьте соединение и ключ SerpAPI.") from None
+        if not isinstance(payload, dict) or payload.get("error"):
+            raise RuntimeError("SerpAPI не выполнил запрос. Проверьте ключ и лимит запросов.")
         results = []
         for item in payload.get("shopping_results", [])[:int(limit)]:
-            price = item.get("extracted_price")
-            if price is None:
-                match = re.search(r"[0-9][0-9\s.,]*", str(item.get("price", "")))
-                price = float(match.group(0).replace(" ", "").replace(",", ".")) if match else None
+            label = str(item.get("price") or "")
+            if not re.search(r"₽|руб|RUB", label, re.I):
+                continue
+            try:
+                price = float(item.get("extracted_price"))
+            except (TypeError, ValueError):
+                match = re.search(r"\d[\d\s]*(?:[.,]\d{1,2})?", label)
+                if not match:
+                    continue
+                price = float("".join(match[0].split()).replace(",", "."))
+            if not np.isfinite(price) or price <= 0:
+                continue
             results.append({"name": item.get("title") or "Товар без названия", "price": price,
                             "price_text": item.get("price") or "Цена не указана", "source_name": item.get("source") or "Интернет-магазин",
                             "product_url": item.get("link") or item.get("product_link") or "",

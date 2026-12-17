@@ -1,13 +1,22 @@
-"""SQLite storage and backward-compatible migrations for GiftFinder PRO 2.1."""
+"""SQLite storage and backward-compatible migrations for GiftFinder PRO 2.6."""
 from pathlib import Path
 import sqlite3
 
 DB_PATH = Path(__file__).with_name("gifts.db")
 
 
+class DatabaseConnection(sqlite3.Connection):
+    """Commit or roll back before releasing the file handle, including on Windows."""
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
 def connect_db(db_path=None):
     """Foreign-key enforcement is a per-connection setting in SQLite."""
-    conn = sqlite3.connect(str(db_path or DB_PATH), timeout=20)
+    conn = sqlite3.connect(str(db_path or DB_PATH), timeout=20, factory=DatabaseConnection)
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -132,6 +141,7 @@ def init_db(db_path=None):
     path = str(db_path or DB_PATH)
     with connect_db(path) as conn:
         conn.executescript("""
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS Gifts (
             gift_id INTEGER PRIMARY KEY, name TEXT, category TEXT, tags_en TEXT,
             gender TEXT, price REAL, description TEXT, image_url TEXT
@@ -171,6 +181,11 @@ def init_db(db_path=None):
         conn.execute("UPDATE Gifts SET max_age=120 WHERE max_age IS NULL")
         conn.execute("UPDATE Gifts SET source='catalog' WHERE source IS NULL OR source='' ")
 
+        if "is_demo" not in _columns(conn, "Recipients"):
+            _add_column(conn, "Recipients", "is_demo", "INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE Recipients SET is_demo=1 WHERE user_id=0 AND name IN ('[ТЕСТ] Алексей','[ТЕСТ] Мария','[ТЕСТ] Ирина')")
+        _add_column(conn, "Interactions", "rating", "INTEGER")
+        conn.execute("UPDATE Interactions SET rating=CASE action WHEN 'like' THEN 1 WHEN 'dislike' THEN -1 END WHERE rating IS NULL")
         # Keep the original seed records and append new IDs only when absent.
         conn.execute("""INSERT OR IGNORE INTO Gifts
             (gift_id,name,category,tags_en,gender,price,description,image_url,min_age,max_age,source)
@@ -211,7 +226,18 @@ def init_db(db_path=None):
             conn.execute("UPDATE Gifts SET image_url=? WHERE category=? AND (image_url IS NULL OR TRIM(image_url)='')",
                          (image_url, category))
 
+        # Legacy demo profiles belonged to account 0. Transfer their dependent
+        # records in the same transaction before enforcing the composite keys.
+        if conn.execute("SELECT 1 FROM Recipients WHERE is_demo=1 AND user_id=0").fetchone():
+            conn.execute("PRAGMA defer_foreign_keys=ON")
+            for table in ("Favorites", "Interactions"):
+                conn.execute(f"""UPDATE {table} SET user_id=1 WHERE user_id=0 AND
+                    recipient_id IN (SELECT recipient_id FROM Recipients WHERE is_demo=1 AND user_id=0)""")
+            conn.execute("UPDATE Recipients SET user_id=1 WHERE is_demo=1 AND user_id=0")
         _migrate_foreign_keys(conn)
+        violation = conn.execute("PRAGMA foreign_key_check").fetchone()
+        if violation:
+            raise ValueError(f"Некорректная ссылка в таблице {violation[0]}, строка {violation[1]}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_gifts_price_gender ON Gifts(price,gender)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_gifts_category ON Gifts(category)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_interactions_user_recipient ON Interactions(user_id,recipient_id)")
@@ -224,3 +250,4 @@ def init_db(db_path=None):
 
 if __name__ == "__main__":
     print(f"База данных готова: {init_db()}")
+

@@ -1,7 +1,7 @@
-"""GiftFinder PRO 2.1 — transparent hybrid gift recommendations."""
+"""GiftFinder PRO 2.6 — transparent hybrid gift recommendations."""
+from html import escape
 from pathlib import Path
 import os
-from html import escape
 from urllib.parse import quote_plus
 
 import pandas as pd
@@ -28,7 +28,7 @@ div[data-testid="stVerticalBlockBorderWrapper"] { height:100%; min-height:690px;
 
 st.title("🎁 GiftFinder PRO")
 st.caption("Гибридная рекомендательная система подбора подарков. Процент на карточке — нормированный рейтинг кандидата, не вероятность.")
-for key, default in {"current_recipient_id": None, "recs": None, "recs_recipient_id": None, "recs_budget": None,
+for key, default in {"current_recipient_id": None, "recs": None, "page_index": 0,
                      "last_budget": 10000, "online_results": None}.items():
     st.session_state.setdefault(key, default)
 
@@ -46,14 +46,17 @@ def gender_label(code):
     return {"M": "Мужской", "F": "Женский", "U": "Не указан"}.get(code, "Не указан")
 
 
+card_engine = GiftRecommender(DB_PATH)
+
+
 def render_gift_card(gift, recipient_id, budget, context="catalog"):
-    engine = GiftRecommender(DB_PATH)
+    engine = card_engine
     gid = int(gift["gift_id"])
     with st.container(border=True):
         image_url = gift.get("image_url")
         if isinstance(image_url, str) and image_url.strip():
             try:
-                st.image(image_url, use_container_width=True)
+                st.image(image_url, width="stretch")
             except Exception:
                 st.info("Фотография временно недоступна")
         else:
@@ -74,8 +77,9 @@ def render_gift_card(gift, recipient_id, budget, context="catalog"):
                 st.write(f"Соответствие интересам и описанию: {float(gift.get('content_score', 0)):.3f}")
                 st.write(f"Совпадение категории: {float(gift.get('category_score', 0)):.3f}")
                 cf = gift.get("cf_score")
-                st.write(f"Сходство с другими профилями: {'нет данных' if pd.isna(cf) else f'{float(cf):.3f}'}")
-                st.write(f"Оценка по предыдущим реакциям: {float(gift.get('feedback_score', 0)):.3f}")
+                st.write(f"Оценка по реакциям похожих профилей: {'нет данных' if pd.isna(cf) else f'{float(cf):.3f}'}")
+                feedback = gift.get("feedback_score")
+                st.write("Оценка по предыдущим реакциям:", "нет данных" if pd.isna(feedback) else f"{feedback:.3f}")
                 st.write(f"Соответствие бюджету: {float(gift.get('budget_score', 0)):.3f}")
         else:
             st.caption(str(gift.get("category") or "Каталог подарков"))
@@ -83,32 +87,22 @@ def render_gift_card(gift, recipient_id, budget, context="catalog"):
         links = GiftRecommender.marketplace_links(gift.get("name", ""))
         l1, l2 = st.columns(2)
         with l1:
-            st.link_button("Wildberries", links["wb_link"], use_container_width=True)
+            st.link_button("Wildberries", links["wb_link"], width="stretch")
         with l2:
-            st.link_button("Ozon", links["ozon_link"], use_container_width=True)
-        st.link_button("Поиск Google", links["google_link"], use_container_width=True)
+            st.link_button("Ozon", links["ozon_link"], width="stretch")
+        st.link_button("Поиск Google", links["google_link"], width="stretch")
 
         favorite = engine.is_favorite(USER_ID, recipient_id, gid)
         f1, f2, f3 = st.columns(3)
         with f1:
-            if st.button("❤️ Сохранено" if favorite else "♡ В избранное", key=f"fav-{context}-{recipient_id}-{gid}", use_container_width=True):
+            if st.button("❤️ Сохранено" if favorite else "♡ В избранное", key=f"fav-{context}-{recipient_id}-{gid}", width="stretch"):
                 engine.remove_favorite(USER_ID, recipient_id, gid) if favorite else engine.add_favorite(USER_ID, recipient_id, gid)
-                st.session_state.recs = None
                 st.rerun()
-        if context.startswith("recommendations"):
-            with f2:
-                if st.button("👍 Нравится", key=f"like-{context}-{recipient_id}-{gid}", use_container_width=True):
-                    engine.save_feedback(USER_ID, recipient_id, gid, "like")
-                    st.session_state.recs = engine.hybrid_recommend(USER_ID, recipient_id, budget)
-                    st.session_state.recs_recipient_id = recipient_id
-                    st.session_state.recs_budget = budget
-                    st.rerun()
-            with f3:
-                if st.button("👎 Не подходит", key=f"dislike-{context}-{recipient_id}-{gid}", use_container_width=True):
-                    engine.save_feedback(USER_ID, recipient_id, gid, "dislike")
-                    st.session_state.recs = engine.hybrid_recommend(USER_ID, recipient_id, budget)
-                    st.session_state.recs_recipient_id = recipient_id
-                    st.session_state.recs_budget = budget
+        for col, action, label in [(f2, "like", "👍 Нравится"), (f3, "dislike", "👎 Не подходит")]:
+            with col:
+                if st.button(label, key=f"{action}-{context}-{recipient_id}-{gid}", width="stretch"):
+                    engine.save_feedback(USER_ID, recipient_id, gid, action)
+                    st.session_state.page_index = 0
                     st.rerun()
 
 
@@ -204,22 +198,27 @@ else:
             recipient = profiles[profiles.recipient_id == rid].iloc[0]
             st.session_state.current_recipient_id = int(rid)
             st.info(f"**{recipient['name']}** · {recipient['age']} лет\n\nПол: {gender_label(recipient['gender'])}\n\nИнтересы: {recipient['interests'] or 'не указаны'}")
-            budget = st.slider("Бюджет, ₽", 500, 100000, int(st.session_state.last_budget), 500, key="recommendation_budget")
+            budget = st.slider("Бюджет, ₽", 500, 100000, 10000, 500, key="recommendation_budget")
             st.session_state.last_budget = budget
-            if st.button("✨ Сформировать персональные рекомендации", type="primary", use_container_width=True):
-                engine = GiftRecommender(DB_PATH)
-                engine.rebuild_similarity_matrix()
-                st.session_state.recs = engine.hybrid_recommend(USER_ID, int(rid), budget, limit=12)
-                st.session_state.recs_recipient_id = int(rid)
-                st.session_state.recs_budget = budget
-            if st.button("🔄 Пересчитать подборку", use_container_width=True):
-                engine = GiftRecommender(DB_PATH)
-                st.session_state.recs = engine.hybrid_recommend(USER_ID, int(rid), budget, limit=12)
-                st.session_state.recs_recipient_id = int(rid)
-                st.session_state.recs_budget = budget
+            criteria = (int(rid), int(budget))
+            if st.session_state.get("criteria") != criteria:
+                st.session_state.criteria = criteria
+                st.session_state.recs = None
+                st.session_state.page_index = 0
+            if st.button("✨ Сформировать персональные рекомендации", type="primary", width="stretch"):
+                st.session_state.recs = True
+                st.session_state.page_index = 0
+            recs = None
+            if st.session_state.recs:
+                ranked = card_engine.hybrid_recommend(USER_ID, int(rid), budget, limit=len(card_engine.gifts))
+                pages = max(1, (len(ranked) + 11) // 12)
+                if pages > 1 and st.button("🔄 Показать следующую подборку", width="stretch"):
+                    st.session_state.page_index += 1
+                page = st.session_state.page_index % pages
+                recs = ranked.iloc[page * 12:(page + 1) * 12]
+                if pages > 1:
+                    st.caption(f"Страница {page + 1} из {pages}")
         with right:
-            recs = st.session_state.recs if (st.session_state.recs_recipient_id == int(rid)
-                                           and st.session_state.recs_budget == budget) else None
             if recs is None:
                 st.markdown("### Здесь появятся персональные рекомендации")
                 st.caption("Система проанализирует интересы, возраст, пол, бюджет, предыдущие оценки и сходство с другими профилями.")
@@ -228,7 +227,7 @@ else:
                 st.caption("Откройте вкладку «Каталог», чтобы посмотреть все подходящие товары, включая уже оценённые.")
             else:
                 recipient_name = str(recipient["name"])
-                st.success(f"Подборка для {recipient_name}: найдено {len(recs)} вариантов")
+                st.success(f"Профиль «{recipient_name}», найдено {len(recs)} вариантов")
                 st.caption("Процент показывает нормированный итоговый рейтинг алгоритма, а не вероятность покупки или гарантированного одобрения.")
                 for start in range(0, len(recs), 2):
                     cols = st.columns(2, gap="medium")
@@ -272,10 +271,11 @@ else:
 
         # Персональная рекламная полка: рекомендации именно выбранному получателю.
         st.markdown("---")
-        st.markdown(f"### ✨ Персональные предложения для {cat_profile['name']}")
+        st.markdown(f"### ✨ Персональные предложения · {cat_profile['name']}")
         st.caption("Подборка формируется рекомендательным алгоритмом по интересам, возрасту, полу, бюджету и истории оценок. Это не случайная реклама.")
-        catalog_recs = engine.hybrid_recommend(USER_ID, int(cat_rid), cat_budget or 1000000,
-                                               limit=9, category=category, search=search)
+        catalog_recs = engine.hybrid_recommend(
+            USER_ID, int(cat_rid), cat_budget or 1000000, limit=9,
+            category=category, search=search)
         if catalog_recs.empty:
             st.info(f"Для профиля «{cat_profile['name']}» пока нет новых рекомендаций по выбранным фильтрам. Попробуйте изменить категорию, поиск или бюджет либо оцените больше товаров.")
         else:
@@ -298,7 +298,7 @@ else:
         if catalog.empty:
             st.info("По заданным параметрам товаров нет.")
         else:
-            for start in range(0, min(len(catalog), 150), 3):
+            for start in range(0, len(catalog), 3):
                 cols = st.columns(3)
                 for offset, col in enumerate(cols):
                     pos = start + offset
@@ -314,28 +314,35 @@ else:
         online_profile = profiles[profiles.recipient_id == online_rid].iloc[0]
         online_budget = st.number_input("Бюджет, ₽", min_value=0, max_value=1000000, value=10000, step=500, key="online_budget")
         query_default = str(online_profile["interests"] or "подарок")
-        query = st.text_input("Поисковый запрос", value=query_default, key="online_query")
+        query = st.text_input("Поисковый запрос", value=query_default, key=f"online_query_{online_rid}")
+        search_key = (online_rid, query, online_budget)
+        if st.session_state.get("search_key") != search_key:
+            st.session_state.search_key = search_key
+            st.session_state.online_results = None
         if st.button("🔎 Найти товары", type="primary"):
             api_key = os.getenv("SERPAPI_KEY", "")
             try:
                 api_key = api_key or st.secrets.get("SERPAPI_KEY", "")
             except Exception:
                 pass
-            search_query = f"{query} подарок до {online_budget} рублей"
+            search_query = f"{query} подарок" + (f" до {online_budget} рублей" if online_budget else "")
             if api_key:
                 with st.spinner("Ищем товары..."):
                     try:
-                        st.session_state.online_results = GiftRecommender.search_online_products(search_query, api_key, 12)
+                        items = GiftRecommender.search_online_products(search_query, api_key, 12)
+                        st.session_state.online_results = [x for x in items if not online_budget or x["price"] <= online_budget]
+                        if not st.session_state.online_results:
+                            st.info("Не найдено товаров с ценой в рублях в пределах бюджета.")
                     except RuntimeError as exc:
                         st.error(str(exc))
                         st.session_state.online_results = []
             else:
                 st.session_state.online_results = []
-                st.info("SerpAPI_KEY не настроен. Ниже сформированы ссылки на поисковые страницы.")
+                st.info("SERPAPI_KEY не настроен. Ниже сформированы ссылки на поисковые страницы.")
             q = quote_plus(search_query)
-            st.link_button("Искать на Wildberries", f"https://www.wildberries.ru/catalog/0/search.aspx?search={q}", use_container_width=True)
-            st.link_button("Искать на Ozon", f"https://www.ozon.ru/search/?text={q}", use_container_width=True)
-            st.link_button("Искать в Google", f"https://www.google.com/search?q={q}", use_container_width=True)
+            st.link_button("Искать на Wildberries", f"https://www.wildberries.ru/catalog/0/search.aspx?search={q}", width="stretch")
+            st.link_button("Искать на Ozon", f"https://www.ozon.ru/search/?text={q}", width="stretch")
+            st.link_button("Искать в Google", f"https://www.google.com/search?q={q}", width="stretch")
         if st.session_state.online_results:
             results = st.session_state.online_results
             st.markdown("### Результаты поиска")
@@ -348,13 +355,13 @@ else:
                     item = results[index]
                     with col, st.container(border=True):
                         if item.get("image_url"):
-                            st.image(item["image_url"], use_container_width=True)
+                            st.image(item["image_url"], width="stretch")
                         st.markdown(f"**{item['name']}**")
                         st.markdown(f"**{item.get('price_text', 'Цена не указана')}**")
                         st.caption(item.get("source_name", "Интернет-магазин"))
                         if item.get("product_url"):
-                            st.link_button("Открыть товар", item["product_url"], use_container_width=True)
-                        if st.button("＋ Добавить в каталог", key=f"import-{index}", use_container_width=True):
+                            st.link_button("Открыть товар", item["product_url"], width="stretch")
+                        if st.button("＋ Добавить в каталог", key=f"import-{index}", width="stretch"):
                             new_id, added = GiftRecommender(DB_PATH).add_catalog_product(item)
                             st.success(f"Товар добавлен (ID {new_id})." if added else "Этот товар уже есть в каталоге.")
 
@@ -367,23 +374,23 @@ else:
             st.success(f"Пересчёт завершён. Сохранено пар сходства: {pairs}.")
         summary = engine.matrix_summary()
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Профили с оценками", summary["profiles"])
+        m1.metric("Активные профили", summary["profiles"])
         m2.metric("Товары в матрице", summary["gifts"])
-        m3.metric("Оценки", summary["ratings"])
-        m4.metric("Ненулевые связи", summary["similarity_pairs"])
-        st.write(f"Доля ненулевых элементов матрицы: **{summary['density']:.1%}**")
+        m3.metric("Ненулевые значения", summary["ratings"])
+        m4.metric("Направленные пары", summary["similarity_pairs"])
+        st.write(f"Заполнение разреженной матрицы: **{summary['density']:.1%}**")
         st.progress(int(summary["density"] * 100))
-        st.info("Строки матрицы предпочтений — профили получателей, столбцы — товары. Лайк = +1, дизлайк = −1, отсутствие оценки = 0. Для профилей рассчитывается знаковое косинусное сходство в диапазоне от −1 до 1. Расстояние нормируется по формуле d = (1 − сходство) / 2 и находится в диапазоне от 0 до 1. Отрицательное сходство означает противоположные оценки. Пары сохраняются в SQLite в таблице RecipientSimilarities.")
+        st.info("Строки матрицы предпочтений — профили получателей, столбцы — товары. Лайк = +1, дизлайк = −1, избранное без оценки = +0,5, отсутствие действия = 0. Для профилей рассчитывается знаковое косинусное сходство в диапазоне от −1 до 1. Расстояние нормируется по формуле d = (1 − сходство) / 2 и находится в диапазоне от 0 до 1. Отрицательное сходство означает противоположные оценки. Пары сохраняются в SQLite в таблице RecipientSimilarities.")
         st.caption("В матрице: лайк = +1, дизлайк = −1, избранное = +0,5. Явная оценка всегда важнее избранного; отсутствие действия = 0.")
         preference = engine.get_preference_matrix()
         if not preference.empty:
             st.markdown("**Матрица предпочтений (строки — профили, столбцы — товары)**")
-            st.caption("1 — лайк, −1 — дизлайк, 0,5 — избранное без явной оценки, 0 — действие отсутствует. Для компактности показываются ID профилей и товаров.")
+            st.caption("1 — лайк, −1 — дизлайк, 0 — оценка отсутствует. Для компактности показываются ID профилей и товаров.")
             profile_name_map = dict(zip(profiles["recipient_id"].astype(int), profiles["name"].astype(str)))
             gift_name_map = dict(zip(engine.gifts["gift_id"].astype(int), engine.gifts["name"].astype(str)))
             preference.index = [f"{profile_name_map.get(int(x), x)} (ID {x})" for x in preference.index]
             preference.columns = [f"{gift_name_map.get(int(x), x)} (ID {x})" for x in preference.columns]
-            st.dataframe(preference, use_container_width=True)
+            st.dataframe(preference, width="stretch")
         else:
             st.info("Матрица предпочтений пока пуста: добавьте лайки или дизлайки.")
 
@@ -397,9 +404,9 @@ else:
             distances.index = similarity.index
             distances.columns = similarity.columns
             st.markdown("**Матрица косинусного сходства профилей**")
-            st.dataframe(similarity.round(3), use_container_width=True)
+            st.dataframe(similarity.round(3), width="stretch")
             st.markdown("**Матрица расстояний между профилями (d = (1 − similarity) / 2)**")
-            st.dataframe(distances.round(3), use_container_width=True)
+            st.dataframe(distances.round(3), width="stretch")
             st.caption("Сходство 1 означает одинаковое направление оценок, 0 — отсутствие линейной связи, −1 — противоположные оценки. Расстояние 0 означает совпадение, 1 — максимальное различие. Процент соответствия в карточке — нормированный рейтинг, а не вероятность успеха.")
         st.markdown("---")
         st.markdown("### 🔎 Кому и что рекомендует коллаборативная фильтрация")
@@ -420,9 +427,9 @@ else:
                 neighbor_view["distance"] = neighbor_view["distance"].round(3)
                 st.dataframe(neighbor_view.rename(columns={
                     "name": "Похожий профиль", "similarity": "Сходство",
-                    "distance": "Расстояние", "shared_ratings": "Общих оценок"
-                })[["Похожий профиль", "Сходство", "Расстояние", "Общих оценок"]],
-                    use_container_width=True, hide_index=True)
+                    "distance": "Расстояние", "shared_ratings": "Общих товаров"
+                })[["Похожий профиль", "Сходство", "Расстояние", "Общих товаров"]],
+                    width="stretch", hide_index=True)
                 cf_budget = st.number_input("Максимальный бюджет для рекомендаций похожих профилей, ₽",
                                             min_value=0, max_value=1000000, value=20000, step=500, key="model_cf_budget")
                 neighbor_gifts = engine.get_neighbor_gift_recommendations(int(model_rid), cf_budget or 1000000, limit=12)
@@ -438,7 +445,7 @@ else:
                                 item = neighbor_gifts.iloc[pos]
                                 with col, st.container(border=True):
                                     if str(item.get("image_url") or "").strip():
-                                        st.image(item["image_url"], use_container_width=True)
+                                        st.image(item["image_url"], width="stretch")
                                     st.markdown(f"**{item.get('name', 'Подарок')}**")
                                     price = pd.to_numeric(pd.Series([item.get("price")]), errors="coerce").iloc[0]
                                     st.markdown(f"**{price:,.0f} ₽**".replace(",", " ") if pd.notna(price) else "Цена не указана")
@@ -448,17 +455,17 @@ else:
                                     links = GiftRecommender.marketplace_links(item.get("name", ""))
                                     b1, b2 = st.columns(2)
                                     with b1:
-                                        st.link_button("Wildberries", links["wb_link"], use_container_width=True)
+                                        st.link_button("Wildberries", links["wb_link"], width="stretch")
                                     with b2:
-                                        st.link_button("Ozon", links["ozon_link"], use_container_width=True)
+                                        st.link_button("Ozon", links["ozon_link"], width="stretch")
 
         st.markdown("---")
         st.markdown("### 🧪 Демонстрационные данные для проверки алгоритма")
         st.caption("Создаёт три профиля с пометкой [ТЕСТ] и заранее заданными лайками/дизлайками. Они нужны для учебной демонстрации коллаборативной фильтрации и не заменяют реальные пользовательские оценки.")
-        demo_count = int(db_read("SELECT COUNT(*) AS n FROM Recipients WHERE name LIKE '[ТЕСТ] %'").iloc[0]["n"])
+        demo_count = int(db_read("SELECT COUNT(*) AS n FROM Recipients WHERE is_demo=1").iloc[0]["n"])
         d1, d2 = st.columns(2)
         with d1:
-            if st.button("Создать / пересоздать тестовые профили", type="primary", use_container_width=True):
+            if st.button("Создать / пересоздать тестовые профили", type="primary", width="stretch"):
                 try:
                     demo_ids = engine.create_demo_profiles()
                     st.success(f"Созданы тестовые профили: {', '.join(map(str, demo_ids))}. Матрицы пересчитаны.")
@@ -466,10 +473,10 @@ else:
                 except Exception as exc:
                     st.error(f"Не удалось создать демонстрационные данные: {exc}")
         with d2:
-            if st.button("Удалить тестовые профили", disabled=(demo_count == 0), use_container_width=True):
+            if st.button("Удалить тестовые профили", disabled=(demo_count == 0), width="stretch"):
                 removed = engine.remove_demo_profiles()
                 st.success(f"Удалено тестовых профилей: {removed}. Настоящие профили не затронуты.")
                 st.rerun()
         st.caption(f"Сейчас в базе тестовых профилей: {demo_count}.")
         if summary["similarity_pairs"] == 0:
-            st.warning("Пока нет положительных связей между разными профилями. Добавьте общие оценки или создайте демонстрационные профили.")
+            st.warning("Пока нет пар между разными профилями. Добавьте общие оценки или создайте демонстрационные профили.")
